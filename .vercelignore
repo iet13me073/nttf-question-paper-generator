@@ -1,0 +1,6 @@
+.env
+bin/
+tests/
+__pycache__/
+.pytest_cache/
+*.bat

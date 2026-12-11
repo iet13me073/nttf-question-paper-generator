@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Academic Question Paper Generator (Set A, B, C)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="container header-inner">
+      <div>
+        <h1>Academic Question Paper Generator</h1>
+        <p class="subtitle">Upload Excel (.xlsx) or Word (.docx) Question Banks &rarr; Verify &rarr; Export Set A, Set B &amp; Set C (.docx)</p>
+      </div>
+      <div class="template-links">
+        <a class="btn btn-ghost" href="/api/templates/excel" download>Excel Template</a>
+        <a class="btn btn-ghost" href="/api/templates/word" download>Word Template</a>
+        <a class="btn btn-ghost" href="/api/templates/excel-sample" download>Sample Full Excel</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-grid">
+    <!-- Gemini API Settings -->
+    <section class="card gemini-card">
+      <div class="card-header spread">
+        <div class="header-left">
+          <span class="step-badge gemini-badge">&#10024;</span>
+          <div>
+            <h2>Gemini API Configuration</h2>
+            <p id="geminiEnvNote" class="muted">Use Google Gemini API for AI question extraction and academic exam setter selection.</p>
+          </div>
+        </div>
+        <span id="geminiStatusPill" class="badge badge-warning">No API Key Entered</span>
+      </div>
+
+      <div class="gemini-grid">
+        <div class="field-group">
+          <label for="geminiApiKey">Gemini API Key</label>
+          <input id="geminiApiKey" type="password" placeholder="Paste your Gemini API key (AIza...)" autocomplete="off" />
+          <label class="checkbox-label small-check">
+            <input id="saveApiKeyLocal" type="checkbox" checked />
+            <span>Remember API key in this browser</span>
+          </label>
+        </div>
+
+        <div class="field-group">
+          <label for="geminiModel">Gemini Model</label>
+          <select id="geminiModel">
+            <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Fast &amp; Recommended)</option>
+            <option value="gemini-3.5-flash">gemini-3.5-flash (Balanced)</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash (Advanced)</option>
+          </select>
+        </div>
+
+        <div class="field-group toggles-col">
+          <label class="checkbox-label">
+            <input id="useGeminiExtract" type="checkbox" />
+            <span>Use Gemini AI to extract questions (best for scanned PDFs / messy docs)</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="useGeminiGenerate" type="checkbox" checked />
+            <span>Use Gemini AI as Exam Setter to select &amp; verify Set A, B, C</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 1: Upload -->
+    <section class="card">
+      <div class="card-header">
+        <span class="step-badge">1</span>
+        <div>
+          <h2>Upload Question Bank File(s)</h2>
+          <p class="muted">Supports <code>.xlsx</code>, <code>.xls</code>, <code>.csv</code>, <code>.docx</code>, <code>.doc</code>, <code>.pdf</code>, and <code>.zip</code> archives. Duplicate questions across files are automatically removed.</p>
+        </div>
+      </div>
+
+      <div id="dropZone" class="drop-zone" tabindex="0">
+        <input id="fileInput" type="file" accept=".xlsx,.xlsm,.xls,.csv,.docx,.doc,.pdf,.zip" multiple hidden />
+        <div class="drop-icon">&#128196;</div>
+        <p class="drop-title">Drag &amp; drop your Excel, CSV, Word, PDF, or ZIP Question Bank here</p>
+        <p class="muted">or <button id="browseBtn" type="button" class="link-btn">browse files</button> from your computer</p>
+        <div id="selectedFiles" class="file-chips"></div>
+      </div>
+
+      <div class="actions-row">
+        <button id="parseBtn" class="btn btn-primary" type="button" disabled>Extract &amp; Verify Questions</button>
+        <button id="sampleBtn" class="btn btn-secondary" type="button">Load Built-in Sample Bank (45 MCQs)</button>
+      </div>
+    </section>
+
+    <!-- Step 2: Verification & Bank Preview -->
+    <section id="verificationSection" class="card hidden">
+      <div class="card-header">
+        <span class="step-badge">2</span>
+        <div>
+          <h2>Verification &amp; Question Bank Summary</h2>
+          <p id="bankTotalsText" class="muted"></p>
+        </div>
+      </div>
+
+      <div id="alertContainer"></div>
+
+      <div class="table-wrap">
+        <table class="status-table">
+          <thead>
+            <tr>
+              <th>Section / Question Type</th>
+              <th>Per Set</th>
+              <th>Ideal (3 Unique Sets)</th>
+              <th>Extracted (Unique)</th>
+              <th>Duplicates Removed</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="categoryTableBody"></tbody>
+        </table>
+      </div>
+
+      <details class="bank-inspector">
+        <summary>Inspect Extracted Questions &amp; MCQ Verification Details</summary>
+        <div class="tabs" id="bankTabs">
+          <button class="tab active" data-bank-tab="mcqs" type="button">MCQs</button>
+          <button class="tab" data-bank-tab="fill_blanks" type="button">Fill in the Blanks</button>
+          <button class="tab" data-bank-tab="match_pairs" type="button">Match Pairs</button>
+          <button class="tab" data-bank-tab="two_marks" type="button">2-Mark</button>
+          <button class="tab" data-bank-tab="three_marks" type="button">3-Mark</button>
+          <button class="tab" data-bank-tab="five_marks" type="button">5-Mark</button>
+        </div>
+        <div id="bankPreviewList" class="preview-list"></div>
+      </details>
+
+      <details class="inspector" open>
+        <summary>Official NTTF Template &amp; Exam Header</summary>
+        <div style="margin-top: 12px;">
+          <label class="checkbox-label" style="margin-bottom: 12px;">
+            <input id="useOfficialTemplate" type="checkbox" checked />
+            <span>Use Official NTTF Word Template (header, logo &amp; typography)</span>
+          </label>
+          <div id="templateMetaFields" class="gemini-grid">
+            <div class="field-group">
+              <label for="metaCourse">Programme / Course</label>
+              <input id="metaCourse" type="text" value="DIPLOMA IN MECHATRONICS ENGINEERING" />
+            </div>
+            <div class="field-group">
+              <label for="metaSubtitle">Subtitle (optional)</label>
+              <input id="metaSubtitle" type="text" placeholder="Leave blank to omit" />
+            </div>
+            <div class="field-group">
+              <label for="metaExamTitle">Examination Title</label>
+              <input id="metaExamTitle" type="text" value="X SEMESTER EXAMINATION" />
+            </div>
+            <div class="field-group">
+              <label for="metaSubject">Subject Name</label>
+              <input id="metaSubject" type="text" placeholder="Auto-detected from Question Bank" />
+            </div>
+            <div class="field-group">
+              <label for="metaSubjectCode">Subject Code</label>
+              <input id="metaSubjectCode" type="text" placeholder="e.g. CP35301T" />
+            </div>
+            <div class="field-group">
+              <label for="metaTotalMarks">Total Marks</label>
+              <input id="metaTotalMarks" type="text" value="70 Marks" />
+            </div>
+            <div class="field-group">
+              <label for="metaTotalTime">Total Time</label>
+              <input id="metaTotalTime" type="text" value="2Hr 30 Min" />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="generate-bar">
+        <label class="checkbox-label">
+          <input id="includeSetLabel" type="checkbox" checked />
+          <span>Include <code>SET - A / B / C</code> header at top of each set</span>
+        </label>
+        <button id="generateBtn" class="btn btn-primary" type="button">Generate 3 Sets (Set A, B, C)</button>
+      </div>
+    </section>
+
+    <!-- Step 3: Preview & Export -->
+    <section id="exportSection" class="card hidden">
+      <div class="card-header spread">
+        <div class="header-left">
+          <span class="step-badge">3</span>
+          <div>
+            <h2>Generated Question Papers &amp; Answer Key</h2>
+            <p id="overlapText" class="muted"></p>
+          </div>
+        </div>
+        <div class="export-buttons">
+          <button id="reshuffleBtn" class="btn btn-secondary" type="button">Reshuffle Sets</button>
+          <button id="downloadPaperBtn" class="btn btn-success" type="button">Download Question Papers (.docx)</button>
+          <button id="downloadKeyBtn" class="btn btn-primary" type="button">Download Answer Key (.docx)</button>
+        </div>
+      </div>
+
+      <div id="geminiNotesBox"></div>
+
+      <div class="tabs" id="setTabs">
+        <button class="tab active" data-set-tab="0" type="button">Set A</button>
+        <button class="tab" data-set-tab="1" type="button">Set B</button>
+        <button class="tab" data-set-tab="2" type="button">Set C</button>
+        <button class="tab" data-set-tab="key" type="button">Answer Key Preview</button>
+      </div>
+
+      <div id="paperPreview" class="paper-sheet"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

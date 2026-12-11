@@ -1,0 +1,8 @@
+.env
+.git
+bin/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+*.bat
