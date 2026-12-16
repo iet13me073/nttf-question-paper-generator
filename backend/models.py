@@ -10,6 +10,7 @@ class MCQQuestion(BaseModel):
     options: list[str] = Field(default_factory=list)  # Expected 4 options [a, b, c, d]
     answer: str = ""  # Resolved answer text or letter
     answer_letter: Optional[Literal["a", "b", "c", "d"]] = None
+    topic: str = ""  # Chapter / Unit / Module / Syllabus topic
     source_file: str = ""
     warnings: list[str] = Field(default_factory=list)
 
@@ -18,6 +19,7 @@ class FillBlankQuestion(BaseModel):
     id: str
     question: str
     answer: str = ""
+    topic: str = ""
     source_file: str = ""
     warnings: list[str] = Field(default_factory=list)
 
@@ -28,6 +30,7 @@ class MatchPair(BaseModel):
     column_b: str
     is_pre_shuffled: bool = False
     group_id: str = ""
+    topic: str = ""
     source_file: str = ""
     warnings: list[str] = Field(default_factory=list)
 
@@ -37,6 +40,7 @@ class DescriptiveQuestion(BaseModel):
     question: str
     marks: Literal[2, 3, 5]
     answer: str = ""
+    topic: str = ""
     source_file: str = ""
     warnings: list[str] = Field(default_factory=list)
 
@@ -99,3 +103,4 @@ class VerificationReport(BaseModel):
     mcq_checks: list[str] = Field(default_factory=list)
     categories: list[CategoryReport] = Field(default_factory=list)
     total_available: int = 0
+    syllabus_units: list[str] = Field(default_factory=list)

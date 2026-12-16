@@ -294,7 +294,7 @@ def detect_type_cell(val: str) -> Optional[str]:
 
 
 def _make_mcq(
-    idx: int, question: str, options: list[str], answer: str, source_file: str
+    idx: int, question: str, options: list[str], answer: str, source_file: str, topic: str = ""
 ) -> MCQQuestion:
     q_text = normalize_blanks(strip_question_number(question), allow_space_blanks=True)
     if not options:
@@ -313,12 +313,15 @@ def _make_mcq(
         options=cleaned_opts,
         answer=resolved_ans,
         answer_letter=ans_letter,  # type: ignore[arg-type]
+        topic=clean_space(topic),
         source_file=source_file,
         warnings=warnings,
     )
 
 
-def _make_fib(idx: int, question: str, answer: str, source_file: str) -> FillBlankQuestion:
+def _make_fib(
+    idx: int, question: str, answer: str, source_file: str, topic: str = ""
+) -> FillBlankQuestion:
     q_text = normalize_blanks(strip_question_number(question), allow_space_blanks=True)
     warnings: list[str] = []
     if "________" not in q_text:
@@ -330,6 +333,7 @@ def _make_fib(idx: int, question: str, answer: str, source_file: str) -> FillBla
         id=f"fib-{idx}",
         question=q_text,
         answer=ans,
+        topic=clean_space(topic),
         source_file=source_file,
         warnings=warnings,
     )
@@ -342,6 +346,7 @@ def _make_match(
     source_file: str,
     is_pre_shuffled: bool = False,
     group_id: str = "",
+    topic: str = "",
 ) -> MatchPair:
     a_clean = strip_question_number(col_a)
     b_clean = _LEADING_ALPHA_RE.sub("", clean_space(col_b)).strip()
@@ -354,13 +359,14 @@ def _make_match(
         column_b=b_clean,
         is_pre_shuffled=is_pre_shuffled,
         group_id=group_id,
+        topic=clean_space(topic),
         source_file=source_file,
         warnings=warnings,
     )
 
 
 def _make_desc(
-    idx: int, question: str, marks: int, answer: str, source_file: str
+    idx: int, question: str, marks: int, answer: str, source_file: str, topic: str = ""
 ) -> DescriptiveQuestion:
     q_text = strip_question_number(question)
     return DescriptiveQuestion(
@@ -368,9 +374,40 @@ def _make_desc(
         question=q_text,
         marks=marks,  # type: ignore[arg-type]
         answer=clean_space(answer),
+        topic=clean_space(topic),
         source_file=source_file,
         warnings=[],
     )
+
+
+def _format_unit_label(unit_no: str, unit_name: str, topic_name: str) -> str:
+    u_no = clean_space(unit_no)
+    u_name = clean_space(unit_name)
+    t_name = clean_space(topic_name)
+
+    prefix = ""
+    if u_no:
+        stripped = re.sub(
+            r"^(?:ch(?:apter)?|unit|module|lesson)\.?\s*",
+            "",
+            u_no,
+            flags=re.IGNORECASE,
+        ).strip()
+        stripped = re.sub(r"\.0+$", "", stripped)
+        if re.fullmatch(r"\d+(?:\.\d+)?|[IVXLCDM]+", stripped, re.IGNORECASE):
+            prefix = f"Ch {stripped.upper()}"
+        else:
+            prefix = u_no[:35]
+
+    if prefix and u_name:
+        return f"{prefix}: {u_name[:50]}"
+    if prefix:
+        return prefix
+    if u_name:
+        return u_name[:55]
+    if t_name:
+        return t_name[:55]
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +502,12 @@ def _map_headers(
             col_map["meta_code"] = idx
         elif h in ("course",) and "meta_course" not in col_map:
             col_map["meta_course"] = idx
+        elif h in ("chapter", "chapters", "chapterno", "chaptersno", "unit", "unitno", "module", "moduleno") and "unit_no" not in col_map:
+            col_map["unit_no"] = idx
+        elif h in ("chaptername", "chaptersname", "unitname", "modulename") and "unit_name" not in col_map:
+            col_map["unit_name"] = idx
+        elif h in ("topic", "topicname", "subtopic") and "topic_name" not in col_map:
+            col_map["topic_name"] = idx
 
     # Handle typo like ['Choice-2', 'Choice 2', 'Choice 3', 'Choice 4'] where opt_b was matched twice and opt_a is missing
     if "opt_b" in col_map and "opt_a" not in col_map:
@@ -544,6 +587,7 @@ def _resolve_match_rows(
     raw_match_rows: list[tuple[str, str, str]],
     bank: QuestionBank,
     source_file: str,
+    topics: Optional[list[str]] = None,
 ) -> None:
     """
     Resolve Match the Following rows supporting:
@@ -588,13 +632,16 @@ def _resolve_match_rows(
         b_stripped = _LEADING_ALPHA_RE.sub("", b_val).strip()
         resolved_b = b_stripped
 
+        row_topic = topics[idx] if topics and idx < len(topics) else ""
         k = clean_space(key_val)
         if keys_pair_with_b and k:
             # KEY ANSWER identifies which Column A item matches this row's Column B!
             k_term = strip_question_number(_LEADING_ALPHA_RE.sub("", k).strip())
             if k_term and b_stripped:
                 bank.match_pairs.append(
-                    _make_match(len(bank.match_pairs) + 1, k_term, b_stripped, source_file)
+                    _make_match(
+                        len(bank.match_pairs) + 1, k_term, b_stripped, source_file, topic=row_topic
+                    )
                 )
             continue
 
@@ -616,7 +663,9 @@ def _resolve_match_rows(
 
         if a_clean and resolved_b:
             bank.match_pairs.append(
-                _make_match(len(bank.match_pairs) + 1, a_clean, resolved_b, source_file)
+                _make_match(
+                    len(bank.match_pairs) + 1, a_clean, resolved_b, source_file, topic=row_topic
+                )
             )
 
 
@@ -732,6 +781,10 @@ def _parse_rows_into_bank(
         return clean_space(r[c_idx])
 
     pending_match_rows: list[tuple[str, str, str]] = []
+    pending_match_topics: list[str] = []
+    active_unit_no = ""
+    active_unit_name = ""
+    active_topic = ""
     # State for multi-row MCQ options where options b/c/d continue in `Answers` column on subsequent rows
     pending_mcq: Optional[dict[str, object]] = None
 
@@ -742,14 +795,18 @@ def _parse_rows_into_bank(
         q_val = str(pending_mcq["q"])
         opts_val = list(pending_mcq["opts"])  # type: ignore[arg-type]
         ans_val = str(pending_mcq["ans"])
-        bank.mcqs.append(_make_mcq(len(bank.mcqs) + 1, q_val, opts_val, ans_val, source_file))
+        topic_val = str(pending_mcq.get("topic", ""))
+        bank.mcqs.append(
+            _make_mcq(len(bank.mcqs) + 1, q_val, opts_val, ans_val, source_file, topic=topic_val)
+        )
         pending_mcq = None
 
     def flush_pending_match() -> None:
-        nonlocal pending_match_rows
+        nonlocal pending_match_rows, pending_match_topics
         if pending_match_rows:
-            _resolve_match_rows(pending_match_rows, bank, source_file)
+            _resolve_match_rows(pending_match_rows, bank, source_file, topics=pending_match_topics)
             pending_match_rows = []
+            pending_match_topics = []
 
     for r_idx in range(start_idx, len(rows)):
         r = rows[r_idx]
@@ -761,6 +818,9 @@ def _parse_rows_into_bank(
         if b_hint:
             flush_pending_mcq()
             flush_pending_match()
+            active_unit_no = ""
+            active_unit_name = ""
+            active_topic = ""
             if not (b_hint == "partb" and current_hint in ("2m", "3m", "5m")):
                 current_hint = b_hint
             continue
@@ -780,6 +840,9 @@ def _parse_rows_into_bank(
                 ):
                     flush_pending_mcq()
                     flush_pending_match()
+                    active_unit_no = ""
+                    active_unit_name = ""
+                    active_topic = ""
                     col_map = new_hdr
                     continue
 
@@ -799,6 +862,20 @@ def _parse_rows_into_bank(
             bank.metadata["subject_code"] = cell(r, "meta_code")
         if "course" not in bank.metadata and cell(r, "meta_course"):
             bank.metadata["course"] = cell(r, "meta_course")
+        raw_unit_no = cell(r, "unit_no")
+        raw_unit_name = cell(r, "unit_name")
+        raw_topic_name = cell(r, "topic_name")
+        if raw_unit_no:
+            if raw_unit_no != active_unit_no:
+                active_unit_no = raw_unit_no
+                active_unit_name = raw_unit_name
+            elif raw_unit_name:
+                active_unit_name = raw_unit_name
+        elif raw_unit_name:
+            active_unit_name = raw_unit_name
+        if raw_topic_name:
+            active_topic = raw_topic_name
+        row_topic = _format_unit_label(active_unit_no, active_unit_name, active_topic)
         q_raw = cell(r, "question")
         col_a = cell(r, "col_a")
         col_b = cell(r, "col_b")
@@ -893,6 +970,7 @@ def _parse_rows_into_bank(
                 left, right = left.split(" - ", 1)
             if left or right:
                 pending_match_rows.append((left, right, key_raw))
+                pending_match_topics.append(row_topic)
         elif cat == "mcq":
             opts = [o for o in (opt_a, opt_b, opt_c, opt_d) if o]
             effective_key = key_raw or ans_raw
@@ -918,16 +996,17 @@ def _parse_rows_into_bank(
                             "q": q_raw,
                             "opts": [clean_space(m_first_opt.group(1))],
                             "ans": "",
+                            "topic": row_topic,
                         }
                         continue
             if q_raw:
                 bank.mcqs.append(
-                    _make_mcq(len(bank.mcqs) + 1, q_raw, opts, effective_key, source_file)
+                    _make_mcq(len(bank.mcqs) + 1, q_raw, opts, effective_key, source_file, topic=row_topic)
                 )
         elif cat == "fib":
             if q_raw:
                 bank.fill_blanks.append(
-                    _make_fib(len(bank.fill_blanks) + 1, q_raw, ans_raw, source_file)
+                    _make_fib(len(bank.fill_blanks) + 1, q_raw, ans_raw, source_file, topic=row_topic)
                 )
         elif cat in ("2m", "3m", "5m"):
             marks_int = int(cat[0])
@@ -940,7 +1019,7 @@ def _parse_rows_into_bank(
                     else bank.five_marks
                 )
                 target_list.append(
-                    _make_desc(len(target_list) + 1, q_raw, marks_int, ans_raw, source_file)
+                    _make_desc(len(target_list) + 1, q_raw, marks_int, ans_raw, source_file, topic=row_topic)
                 )
 
     flush_pending_mcq()
@@ -1100,6 +1179,7 @@ def _process_structured_blocks(
     """
     current_part = ""
     current_section: Optional[str] = None
+    current_unit = ""
 
     buf_question = ""
     buf_q_list_key: Optional[tuple[int, int]] = None
@@ -1170,9 +1250,9 @@ def _process_structured_blocks(
                 sec = "fib"
 
         if sec == "mcq":
-            bank.mcqs.append(_make_mcq(len(bank.mcqs) + 1, q, opts, ans, filename))
+            bank.mcqs.append(_make_mcq(len(bank.mcqs) + 1, q, opts, ans, filename, topic=current_unit))
         elif sec == "fib":
-            bank.fill_blanks.append(_make_fib(len(bank.fill_blanks) + 1, q, ans, filename))
+            bank.fill_blanks.append(_make_fib(len(bank.fill_blanks) + 1, q, ans, filename, topic=current_unit))
         elif sec in ("2m", "3m", "5m"):
             marks_int = int(sec[0])
             target = (
@@ -1182,7 +1262,7 @@ def _process_structured_blocks(
                 if marks_int == 3
                 else bank.five_marks
             )
-            target.append(_make_desc(len(target) + 1, q, marks_int, ans, filename))
+            target.append(_make_desc(len(target) + 1, q, marks_int, ans, filename, topic=current_unit))
 
         reset_buf()
 
@@ -1242,6 +1322,7 @@ def _process_structured_blocks(
                     filename,
                     is_pre_shuffled=is_pre_shuffled,
                     group_id=gid,
+                    topic=current_unit,
                 )
             )
 
@@ -1281,6 +1362,17 @@ def _process_structured_blocks(
         ):
             flush_buffer()
             current_section = detected_sec
+            current_unit = ""
+            continue
+
+        if (
+            (is_heading or all_bold)
+            and len(cleaned) < 100
+            and "?" not in cleaned
+            and re.match(r"^(?:UNIT|MODULE|CHAPTER)\s*[-–:\.]?\s*(?:[IVXLCDM]+|\d+)\b", cleaned, re.IGNORECASE)
+        ):
+            flush_buffer()
+            current_unit = cleaned
             continue
 
         if current_section == "skip":

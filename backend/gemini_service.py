@@ -15,7 +15,12 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
-from backend.generator import _build_match_items, _distribute_across_sets, _pick_unambiguous_match_sets
+from backend.generator import (
+    _assign_syllabus_strata,
+    _build_match_items,
+    _distribute_across_sets,
+    _pick_unambiguous_match_sets,
+)
 from backend.models import (
     DescriptiveQuestion,
     FillBlankQuestion,
@@ -44,21 +49,25 @@ class GeminiMCQItem(BaseModel):
     question: str
     options: list[str] = Field(description="Exactly 4 answer choices in order a, b, c, d")
     answer: str = Field(description="Correct option letter (a/b/c/d) or exact matching option text, or empty if unknown")
+    topic: str = Field(default="", description="Chapter, Unit, Module, or Topic label if shown")
 
 
 class GeminiFIBItem(BaseModel):
     question: str = Field(description="Sentence containing ________ for the blank")
     answer: str = ""
+    topic: str = ""
 
 
 class GeminiMatchItem(BaseModel):
     column_a: str
     column_b: str
+    topic: str = ""
 
 
 class GeminiDescItem(BaseModel):
     question: str
     answer: str = ""
+    topic: str = ""
 
 
 class GeminiExtractedBank(BaseModel):
@@ -237,22 +246,22 @@ def extract_questions_with_gemini(
     raw_bank = QuestionBank(parse_notes=list(extracted.extraction_notes))
     for i, m in enumerate(extracted.mcqs, start=1):
         if clean_space(m.question):
-            raw_bank.mcqs.append(_make_mcq(i, m.question, m.options, m.answer, "Gemini AI"))
+            raw_bank.mcqs.append(_make_mcq(i, m.question, m.options, m.answer, "Gemini AI", topic=m.topic))
     for i, f in enumerate(extracted.fill_blanks, start=1):
         if clean_space(f.question):
-            raw_bank.fill_blanks.append(_make_fib(i, f.question, f.answer, "Gemini AI"))
+            raw_bank.fill_blanks.append(_make_fib(i, f.question, f.answer, "Gemini AI", topic=f.topic))
     for i, mp in enumerate(extracted.match_pairs, start=1):
         if clean_space(mp.column_a) and clean_space(mp.column_b):
-            raw_bank.match_pairs.append(_make_match(i, mp.column_a, mp.column_b, "Gemini AI"))
+            raw_bank.match_pairs.append(_make_match(i, mp.column_a, mp.column_b, "Gemini AI", topic=mp.topic))
     for i, q2 in enumerate(extracted.two_marks, start=1):
         if clean_space(q2.question):
-            raw_bank.two_marks.append(_make_desc(i, q2.question, 2, q2.answer, "Gemini AI"))
+            raw_bank.two_marks.append(_make_desc(i, q2.question, 2, q2.answer, "Gemini AI", topic=q2.topic))
     for i, q3 in enumerate(extracted.three_marks, start=1):
         if clean_space(q3.question):
-            raw_bank.three_marks.append(_make_desc(i, q3.question, 3, q3.answer, "Gemini AI"))
+            raw_bank.three_marks.append(_make_desc(i, q3.question, 3, q3.answer, "Gemini AI", topic=q3.topic))
     for i, q5 in enumerate(extracted.five_marks, start=1):
         if clean_space(q5.question):
-            raw_bank.five_marks.append(_make_desc(i, q5.question, 5, q5.answer, "Gemini AI"))
+            raw_bank.five_marks.append(_make_desc(i, q5.question, 5, q5.answer, "Gemini AI", topic=q5.topic))
 
     dedup_counts: dict[str, int] = {}
 
@@ -286,39 +295,57 @@ def extract_questions_with_gemini(
     return clean_bank, dedup_counts
 
 
-def _format_bank_for_prompt(bank: QuestionBank) -> str:
+def _format_bank_for_prompt(bank: QuestionBank, rng: Optional[random.Random] = None) -> str:
     lines: list[str] = []
+    rnd = rng or random.Random()
 
-    def cap(items: list, limit: int) -> list:
-        if len(items) <= limit:
-            return items
-        step = max(1, len(items) // limit)
-        return items[::step][:limit]
+    def sample_stratified_shuffled(items: list, per_set: int, limit: int) -> list[tuple[object, str]]:
+        if not items:
+            return []
+        strata = _assign_syllabus_strata(items, per_set)
+        buckets: dict[str, list[tuple[object, str]]] = {}
+        for item, st in zip(items, strata):
+            label = getattr(item, "topic", "") or st
+            buckets.setdefault(st, []).append((item, label))
+        bucket_keys = list(buckets.keys())
+        for k in bucket_keys:
+            rnd.shuffle(buckets[k])
+        rnd.shuffle(bucket_keys)
 
-    lines.append("=== MCQS (Select 15 per set) ===")
-    for m in cap(bank.mcqs, 90):
-        opts = " | ".join(f"{chr(97+i)}) {o}" for i, o in enumerate(m.options[:4]))
-        lines.append(f"[{m.id}] Q: {m.question[:180]} || Opts: {opts[:180]} || Ans: {m.answer or '?'}")
+        selected: list[tuple[object, str]] = []
+        while len(selected) < limit and any(buckets[k] for k in bucket_keys):
+            for k in bucket_keys:
+                if buckets[k]:
+                    selected.append(buckets[k].pop())
+                    if len(selected) >= limit:
+                        break
+        rnd.shuffle(selected)
+        return selected
 
-    lines.append("\n=== FILL IN THE BLANKS (Select 5 per set) ===")
-    for f in cap(bank.fill_blanks, 45):
-        lines.append(f"[{f.id}] Q: {f.question[:180]} || Ans: {f.answer or '?'}")
+    lines.append("=== MCQS (Select 15 per set across ALL units/parts) ===")
+    for m, lbl in sample_stratified_shuffled(bank.mcqs, 15, 90):
+        opts = " | ".join(f"{chr(97+i)}) {o}" for i, o in enumerate(m.options[:4]))  # type: ignore[attr-defined]
+        lines.append(f"[{m.id}] ({lbl}) Q: {m.question[:170]} || Opts: {opts[:170]} || Ans: {m.answer or '?'}")  # type: ignore[attr-defined]
 
-    lines.append("\n=== MATCH THE FOLLOWING (Select 5 unambiguous pairs per set) ===")
-    for mp in cap(bank.match_pairs, 45):
-        lines.append(f"[{mp.id}] A: {mp.column_a[:100]} <-> B: {mp.column_b[:100]}")
+    lines.append("\n=== FILL IN THE BLANKS (Select 5 per set across ALL units/parts) ===")
+    for f, lbl in sample_stratified_shuffled(bank.fill_blanks, 5, 45):
+        lines.append(f"[{f.id}] ({lbl}) Q: {f.question[:170]} || Ans: {f.answer or '?'}")  # type: ignore[attr-defined]
 
-    lines.append("\n=== 2-MARK QUESTIONS (Select 12 per set) ===")
-    for q in cap(bank.two_marks, 72):
-        lines.append(f"[{q.id}] {q.question[:180]}")
+    lines.append("\n=== MATCH THE FOLLOWING (Select 5 unambiguous pairs per set across ALL units/parts) ===")
+    for mp, lbl in sample_stratified_shuffled(bank.match_pairs, 5, 45):
+        lines.append(f"[{mp.id}] ({lbl}) A: {mp.column_a[:95]} <-> B: {mp.column_b[:95]}")  # type: ignore[attr-defined]
 
-    lines.append("\n=== 3-MARK QUESTIONS (Select 6 per set) ===")
-    for q in cap(bank.three_marks, 40):
-        lines.append(f"[{q.id}] {q.question[:180]}")
+    lines.append("\n=== 2-MARK QUESTIONS (Select 12 per set across ALL units/parts) ===")
+    for q, lbl in sample_stratified_shuffled(bank.two_marks, 12, 72):
+        lines.append(f"[{q.id}] ({lbl}) {q.question[:170]}")  # type: ignore[attr-defined]
 
-    lines.append("\n=== 5-MARK QUESTIONS (Select 2 per set) ===")
-    for q in cap(bank.five_marks, 20):
-        lines.append(f"[{q.id}] {q.question[:180]}")
+    lines.append("\n=== 3-MARK QUESTIONS (Select 6 per set across ALL units/parts) ===")
+    for q, lbl in sample_stratified_shuffled(bank.three_marks, 6, 40):
+        lines.append(f"[{q.id}] ({lbl}) {q.question[:170]}")  # type: ignore[attr-defined]
+
+    lines.append("\n=== 5-MARK QUESTIONS (Select 2 per set across different halves/units) ===")
+    for q, lbl in sample_stratified_shuffled(bank.five_marks, 2, 20):
+        lines.append(f"[{q.id}] ({lbl}) {q.question[:170]}")  # type: ignore[attr-defined]
 
     return "\n".join(lines)
 
@@ -378,20 +405,23 @@ def generate_sets_with_gemini(
         "- five_mark_ids: 2 distinct 5-mark questions\n"
         "Quality & Verification Rules:\n"
         "- Eliminate question repetition across Set A, Set B, and Set C whenever enough unique questions exist; if a pool is smaller than 3x the per-set count, minimize and balance overlap.\n"
-        "- Balance topics and difficulty evenly across Set A, Set B, and Set C.\n"
+        "- FULL SYLLABUS COVERAGE: In EACH set (Set A, Set B, and Set C), spread questions evenly across ALL units/chapters/syllabus parts shown in parentheses so every set covers the entire syllabus.\n"
+        "- RESHUFFLE FRESHLY: Pick a varied random selection and question ordering on every generation rather than reusing sequential runs.\n"
         "- Cross-check all selected MCQ options against their answers and report any data quality observations in quality_notes."
     )
 
-    bank_prompt = _format_bank_for_prompt(bank)
+    rng = random.Random(seed)
+    nonce = rng.randint(100000, 999999)
+    bank_prompt = _format_bank_for_prompt(bank, rng=rng)
     response = _generate_content_with_env_fallback(
         api_key,
         model_name,
-        f"Select Set A, Set B, and Set C from this Question Bank:\n\n{bank_prompt}",
+        f"Generation shuffle nonce: {nonce}\nSelect Set A, Set B, and Set C covering the entire syllabus from this Question Bank:\n\n{bank_prompt}",
         types.GenerateContentConfig(
             system_instruction=system_prompt,
             response_mime_type="application/json",
             response_schema=GeminiThreeSetsResponse,
-            temperature=0.2,
+            temperature=0.7,
         ),
     )
 
@@ -399,7 +429,6 @@ def generate_sets_with_gemini(
     if parsed is None:
         parsed = GeminiThreeSetsResponse.model_validate_json(response.text)
 
-    rng = random.Random(seed)
     valid_mcqs = [m for m in bank.mcqs if len(m.options) == 4]
     mcq_pool = valid_mcqs if len(valid_mcqs) >= 15 else bank.mcqs
 
@@ -421,6 +450,8 @@ def generate_sets_with_gemini(
         twos = _resolve_picked_ids(sel.two_mark_ids, bank.two_marks, 12, fb_2m, idx)
         threes = _resolve_picked_ids(sel.three_mark_ids, bank.three_marks, 6, fb_3m, idx)
         fives = _resolve_picked_ids(sel.five_mark_ids, bank.five_marks, 2, fb_5m, idx)
+        for lst in (mcqs, fibs, matches, twos, threes, fives):
+            rng.shuffle(lst)
 
         generated.append(
             GeneratedSet(

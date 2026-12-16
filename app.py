@@ -14,7 +14,11 @@ from backend.gemini_service import (
     extract_questions_with_gemini,
     generate_sets_with_gemini,
 )
-from backend.generator import generate_three_sets, verify_question_bank
+from backend.generator import (
+    generate_three_sets,
+    summarize_set_syllabus_coverage,
+    verify_question_bank,
+)
 from backend.models import GeneratedSet, PaperHeaderMeta, QuestionBank, VerificationReport
 from backend.parsers import norm_key, parse_excel_bytes, parse_uploaded_files
 from backend.templates import build_excel_template, build_word_template
@@ -62,6 +66,7 @@ class GenerateRequest(BaseModel):
 class GenerateResponse(BaseModel):
     sets: list[GeneratedSet]
     overlap_summary: dict[str, int]
+    syllabus_coverage: dict[str, list[str]] = Field(default_factory=dict)
     quality_notes: list[str] = Field(default_factory=list)
     used_gemini: bool = False
 
@@ -189,9 +194,11 @@ async def generate_sets(req: GenerateRequest):
         sets = generate_three_sets(req.bank, seed=req.seed)
 
     overlap = _compute_overlap_summary(sets)
+    coverage = summarize_set_syllabus_coverage(sets, req.bank)
     return GenerateResponse(
         sets=sets,
         overlap_summary=overlap,
+        syllabus_coverage=coverage,
         quality_notes=quality_notes,
         used_gemini=used_gemini,
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import re
 from typing import Optional, TypeVar
 
 from backend.models import (
@@ -155,7 +156,141 @@ def verify_question_bank(
         mcq_checks=mcq_checks,
         categories=categories,
         total_available=total_available,
+        syllabus_units=_extract_bank_syllabus_units(bank),
     )
+
+
+_UNIT_NUM_RE = re.compile(
+    r"^(?:ch(?:apter)?|unit|module|lesson)\.?\s*([0-9]+(?:\.[0-9]+)?|[ivxlcdm]+)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_unit_key(topic: str) -> str:
+    t = " ".join(str(topic or "").split()).strip()
+    if not t:
+        return ""
+    m = _UNIT_NUM_RE.match(t)
+    if m:
+        return f"unit:{m.group(1).lower()}"
+    return norm_key(t)
+
+
+def _extract_bank_syllabus_units(bank: QuestionBank) -> list[str]:
+    units_by_key: dict[str, str] = {}
+    for attr in ("mcqs", "fill_blanks", "match_pairs", "two_marks", "three_marks", "five_marks"):
+        for item in getattr(bank, attr):
+            raw_topic = " ".join(str(getattr(item, "topic", "") or "").split()).strip()
+            if not raw_topic:
+                continue
+            ukey = _normalize_unit_key(raw_topic)
+            if ukey and ukey not in units_by_key:
+                units_by_key[ukey] = raw_topic
+            elif ukey in units_by_key and len(raw_topic) > len(units_by_key[ukey]):
+                units_by_key[ukey] = raw_topic
+    return list(units_by_key.values())
+
+
+def _assign_syllabus_strata(items: list[T], per_set: int) -> list[str]:
+    """
+    Assign each item a syllabus unit/stratum preserving original Question Bank order.
+    Uses explicit Unit/Chapter labels when at least 2 units exist; otherwise divides the
+    pool into balanced contiguous positional strata across the whole syllabus.
+    """
+    n = len(items)
+    if n == 0:
+        return []
+    raw_keys = [_normalize_unit_key(getattr(item, "topic", "")) for item in items]
+    non_empty = {k for k in raw_keys if k}
+    labeled_count = sum(1 for k in raw_keys if k)
+
+    if len(non_empty) >= 2 and labeled_count >= max(2, n // 2):
+        return [k if k else "general" for k in raw_keys]
+
+    num_strata = min(per_set, max(2, min(5, max(2, n // 3))))
+    if num_strata > n:
+        num_strata = max(1, n)
+    return [f"part:{(idx * num_strata) // n}" for idx in range(n)]
+
+
+def summarize_set_syllabus_coverage(
+    sets: list[GeneratedSet],
+    bank: Optional[QuestionBank] = None,
+) -> dict[str, list[str]]:
+    match_topic_map: dict[str, str] = {}
+    if bank is not None:
+        for mp in bank.match_pairs:
+            if mp.topic:
+                match_topic_map[norm_key(mp.column_a)] = mp.topic
+
+    coverage: dict[str, list[str]] = {}
+    for qset in sets:
+        seen: dict[str, str] = {}
+        for lst in (qset.mcqs, qset.fill_blanks, qset.two_marks, qset.three_marks, qset.five_marks):
+            for item in lst:
+                raw_t = " ".join(str(getattr(item, "topic", "") or "").split()).strip()
+                if raw_t:
+                    uk = _normalize_unit_key(raw_t)
+                    if uk not in seen or len(raw_t) > len(seen[uk]):
+                        seen[uk] = raw_t
+        for mi in qset.match_items:
+            raw_t = match_topic_map.get(norm_key(mi.column_a), "")
+            if raw_t:
+                uk = _normalize_unit_key(raw_t)
+                if uk not in seen or len(raw_t) > len(seen[uk]):
+                    seen[uk] = raw_t
+        coverage[qset.set_name] = list(seen.values())
+    return coverage
+
+
+def _stratified_select_indices(
+    items: list[T],
+    per_set: int,
+    rng: random.Random,
+    is_valid_fn=None,
+    on_pick_fn=None,
+) -> list[list[int]]:
+    """Deal `per_set` indices to 3 sets round-robin, covering all syllabus strata and reshuffling."""
+    n = len(items)
+    unit_of = _assign_syllabus_strata(items, per_set)
+    rand_tie = [rng.random() for _ in range(n)]
+
+    global_use = [0] * n
+    global_unit_use: dict[str, int] = {}
+    set_unit_counts: list[dict[str, int]] = [{}, {}, {}]
+    chosen_indices: list[list[int]] = [[], [], []]
+    used_in_set: list[set[int]] = [set(), set(), set()]
+
+    for _slot in range(per_set):
+        set_order = [0, 1, 2]
+        rng.shuffle(set_order)
+        for s in set_order:
+            s_units = set_unit_counts[s]
+            avail = [i for i in range(n) if i not in used_in_set[s]]
+            candidates = (
+                [i for i in avail if is_valid_fn(s, i)] if is_valid_fn is not None else avail
+            ) or avail
+            best_idx = min(
+                candidates,
+                key=lambda i: (
+                    global_use[i],
+                    s_units.get(unit_of[i], 0),
+                    global_unit_use.get(unit_of[i], 0),
+                    rand_tie[i],
+                ),
+            )
+            chosen_indices[s].append(best_idx)
+            used_in_set[s].add(best_idx)
+            global_use[best_idx] += 1
+            u = unit_of[best_idx]
+            s_units[u] = s_units.get(u, 0) + 1
+            global_unit_use[u] = global_unit_use.get(u, 0) + 1
+            if on_pick_fn is not None:
+                on_pick_fn(s, best_idx)
+
+    for s in range(3):
+        rng.shuffle(chosen_indices[s])
+    return chosen_indices
 
 
 def _distribute_across_sets(
@@ -165,42 +300,12 @@ def _distribute_across_sets(
         raise ValueError(
             f"Not enough unique items ({len(items)}) to pick {per_set} for a single set."
         )
-
-    pool = list(items)
-    rng.shuffle(pool)
-
-    if len(pool) >= per_set * 3:
-        return (
-            pool[:per_set],
-            pool[per_set : per_set * 2],
-            pool[per_set * 2 : per_set * 3],
-        )
-
-    # Track usage count per index in `pool` so overlap is minimized and balanced
-    use_count = [0] * len(pool)
-    sets: list[list[T]] = []
-
-    for _ in range(3):
-        chosen_indices: list[int] = []
-        used_in_this_set: set[int] = set()
-
-        # Sort candidate indices by (use_count, random tie-breaker)
-        candidates = list(range(len(pool)))
-        rng.shuffle(candidates)
-        candidates.sort(key=lambda idx: use_count[idx])
-
-        for idx in candidates:
-            if idx not in used_in_this_set:
-                chosen_indices.append(idx)
-                used_in_this_set.add(idx)
-                use_count[idx] += 1
-                if len(chosen_indices) == per_set:
-                    break
-
-        rng.shuffle(chosen_indices)
-        sets.append([pool[i] for i in chosen_indices])
-
-    return sets[0], sets[1], sets[2]
+    chosen = _stratified_select_indices(items, per_set, rng)
+    return (
+        [items[i] for i in chosen[0]],
+        [items[i] for i in chosen[1]],
+        [items[i] for i in chosen[2]],
+    )
 
 
 def _pick_unambiguous_match_sets(
@@ -223,52 +328,26 @@ def _pick_unambiguous_match_sets(
     full_groups = [g for g in grouped.values() if len(g) == per_set]
     if len(true_pairs) < per_set and full_groups:
         rng.shuffle(full_groups)
-        picked: list[list[MatchPair]] = []
-        for idx in range(3):
-            picked.append(full_groups[idx % len(full_groups)])
+        picked = [full_groups[idx % len(full_groups)] for idx in range(3)]
         return picked[0], picked[1], picked[2]
 
     pool = true_pairs if len(true_pairs) >= per_set else list(pairs)
-    rng.shuffle(pool)
-    use_count = [0] * len(pool)
-    sets: list[list[MatchPair]] = []
+    seen_a: list[set[str]] = [set(), set(), set()]
+    seen_b: list[set[str]] = [set(), set(), set()]
 
-    for _ in range(3):
-        chosen_indices: list[int] = []
-        seen_a: set[str] = set()
-        seen_b: set[str] = set()
+    def _valid(s: int, i: int) -> bool:
+        return norm_key(pool[i].column_a) not in seen_a[s] and norm_key(pool[i].column_b) not in seen_b[s]
 
-        candidates = list(range(len(pool)))
-        rng.shuffle(candidates)
-        candidates.sort(key=lambda idx: use_count[idx])
+    def _picked(s: int, i: int) -> None:
+        seen_a[s].add(norm_key(pool[i].column_a))
+        seen_b[s].add(norm_key(pool[i].column_b))
 
-        # First pass: avoid duplicate Column A / Column B within the same set
-        for idx in candidates:
-            ka = norm_key(pool[idx].column_a)
-            kb = norm_key(pool[idx].column_b)
-            if ka not in seen_a and kb not in seen_b:
-                chosen_indices.append(idx)
-                seen_a.add(ka)
-                seen_b.add(kb)
-                use_count[idx] += 1
-                if len(chosen_indices) == per_set:
-                    break
-
-        # Fallback pass if bank has fewer than `per_set` distinct Column B values
-        if len(chosen_indices) < per_set:
-            used_set = set(chosen_indices)
-            for idx in candidates:
-                if idx not in used_set:
-                    chosen_indices.append(idx)
-                    used_set.add(idx)
-                    use_count[idx] += 1
-                    if len(chosen_indices) == per_set:
-                        break
-
-        rng.shuffle(chosen_indices)
-        sets.append([pool[i] for i in chosen_indices])
-
-    return sets[0], sets[1], sets[2]
+    chosen = _stratified_select_indices(pool, per_set, rng, is_valid_fn=_valid, on_pick_fn=_picked)
+    return (
+        [pool[i] for i in chosen[0]],
+        [pool[i] for i in chosen[1]],
+        [pool[i] for i in chosen[2]],
+    )
 
 
 def _derangement(n: int, rng: random.Random) -> list[int]:
