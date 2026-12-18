@@ -1654,14 +1654,50 @@ def parse_uploaded_files(files: list[tuple[str, bytes]]) -> tuple[QuestionBank, 
         dedup_counts[label] = removed
         return kept
 
+    def dedup_match_list(items: list[MatchPair]) -> list[MatchPair]:
+        group_sizes: dict[str, int] = {}
+        for mp in items:
+            if mp.is_pre_shuffled and mp.group_id:
+                group_sizes[mp.group_id] = group_sizes.get(mp.group_id, 0) + 1
+
+        seen: set[str] = set()
+        seen_groups: set[str] = set()
+        kept: list[MatchPair] = []
+        removed = 0
+        idx = 0
+        while idx < len(items):
+            mp = items[idx]
+            if mp.is_pre_shuffled and mp.group_id and group_sizes.get(mp.group_id, 0) == 5:
+                gid = mp.group_id
+                block = []
+                while idx < len(items) and items[idx].group_id == gid:
+                    block.append(items[idx])
+                    idx += 1
+                sig = "|".join(
+                    sorted(norm_key(b.column_a) + "::" + norm_key(b.column_b) for b in block)
+                )
+                if sig in seen_groups:
+                    removed += len(block)
+                    continue
+                seen_groups.add(sig)
+                kept.extend(block)
+                continue
+
+            idx += 1
+            k = norm_key(mp.column_a) + "::" + norm_key(mp.column_b)
+            if not norm_key(mp.column_a) or not norm_key(mp.column_b) or k in seen:
+                removed += 1
+                continue
+            seen.add(k)
+            kept.append(mp)
+
+        dedup_counts["Match the Following"] = removed
+        return kept
+
     clean_bank = QuestionBank(
         mcqs=dedup_list(raw_bank.mcqs, lambda x: norm_key(x.question), "MCQ"),
         fill_blanks=dedup_list(raw_bank.fill_blanks, lambda x: norm_key(x.question), "Fill in the Blanks"),
-        match_pairs=dedup_list(
-            raw_bank.match_pairs,
-            lambda x: norm_key(x.column_a) + "::" + norm_key(x.column_b),
-            "Match the Following",
-        ),
+        match_pairs=dedup_match_list(raw_bank.match_pairs),
         two_marks=dedup_list(raw_bank.two_marks, lambda x: norm_key(x.question), "2-Mark Questions"),
         three_marks=dedup_list(raw_bank.three_marks, lambda x: norm_key(x.question), "3-Mark Questions"),
         five_marks=dedup_list(raw_bank.five_marks, lambda x: norm_key(x.question), "5-Mark Questions"),

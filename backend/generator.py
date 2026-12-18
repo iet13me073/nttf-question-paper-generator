@@ -78,7 +78,7 @@ def verify_question_bank(
                 f"All {len(bank.mcqs)} MCQs verified: 4 options present and correct answer matches an option."
             )
 
-    # Validate Match pairs for ambiguity (duplicate Column B or Column A)
+    # Validate Match pairs for ambiguity (duplicate Column B or Column A) and missing options
     col_a_keys = [norm_key(p.column_a) for p in bank.match_pairs]
     col_b_keys = [norm_key(p.column_b) for p in bank.match_pairs]
     if len(set(col_b_keys)) < len(col_b_keys):
@@ -88,6 +88,16 @@ def verify_question_bank(
     if len(set(col_a_keys)) < len(col_a_keys):
         warnings.append(
             "Some Match the Following pairs share identical Column A values."
+        )
+    incomplete_match = [p for p in bank.match_pairs if not p.column_a.strip() or not p.column_b.strip()]
+    if incomplete_match:
+        warnings.append(
+            f"{len(incomplete_match)} Match the Following pair(s) are missing Column A or Column B text."
+        )
+    pre_shuffled_match = [p for p in bank.match_pairs if p.is_pre_shuffled]
+    if pre_shuffled_match:
+        warnings.append(
+            f"{len(pre_shuffled_match)} pre-shuffled Word Match item(s) have no explicit answer key; AI Cross-Check will verify matching Column B options before set generation."
         )
 
     # Check FIB blanks and answers
@@ -331,12 +341,25 @@ def _pick_unambiguous_match_sets(
         picked = [full_groups[idx % len(full_groups)] for idx in range(3)]
         return picked[0], picked[1], picked[2]
 
-    pool = true_pairs if len(true_pairs) >= per_set else list(pairs)
+    pool_base = true_pairs if len(true_pairs) >= per_set else list(pairs)
+    clean_pool = [
+        p
+        for p in pool_base
+        if p.column_a.strip()
+        and p.column_b.strip()
+        and not any("flagged" in w.lower() or "incomplete" in w.lower() for w in p.warnings)
+    ]
+    pool = clean_pool if len(clean_pool) >= per_set else pool_base
     seen_a: list[set[str]] = [set(), set(), set()]
     seen_b: list[set[str]] = [set(), set(), set()]
 
     def _valid(s: int, i: int) -> bool:
-        return norm_key(pool[i].column_a) not in seen_a[s] and norm_key(pool[i].column_b) not in seen_b[s]
+        return (
+            bool(pool[i].column_a.strip())
+            and bool(pool[i].column_b.strip())
+            and norm_key(pool[i].column_a) not in seen_a[s]
+            and norm_key(pool[i].column_b) not in seen_b[s]
+        )
 
     def _picked(s: int, i: int) -> None:
         seen_a[s].add(norm_key(pool[i].column_a))

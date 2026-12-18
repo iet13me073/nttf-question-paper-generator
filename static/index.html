@@ -173,11 +173,20 @@
       </details>
 
       <div class="generate-bar">
-        <label class="checkbox-label">
-          <input id="includeSetLabel" type="checkbox" checked />
-          <span>Include <code>SET - A / B / C</code> header at top of each set</span>
-        </label>
-        <button id="generateBtn" class="btn btn-primary" type="button">Generate 3 Sets (Set A, B, C)</button>
+        <div style="display:flex; flex-direction:column; gap:8px;">
+          <label class="checkbox-label">
+            <input id="aiCrossCheckBeforeGen" type="checkbox" checked />
+            <span>AI Cross-Check Match the Following options &amp; MCQ answers before set preparation</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="includeSetLabel" type="checkbox" checked />
+            <span>Include <code>SET - A / B / C</code> header at top of each set</span>
+          </label>
+        </div>
+        <div class="export-buttons">
+          <button id="aiCrossCheckBtn" class="btn btn-secondary" type="button">AI Cross-Check Bank Now</button>
+          <button id="generateBtn" class="btn btn-primary" type="button">Generate 3 Sets (Set A, B, C)</button>
+        </div>
       </div>
     </section>
 

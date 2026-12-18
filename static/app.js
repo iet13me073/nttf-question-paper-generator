@@ -31,6 +31,8 @@ const alertContainer = document.getElementById("alertContainer");
 const categoryTableBody = document.getElementById("categoryTableBody");
 const bankPreviewList = document.getElementById("bankPreviewList");
 const includeSetLabel = document.getElementById("includeSetLabel");
+const aiCrossCheckBeforeGen = document.getElementById("aiCrossCheckBeforeGen");
+const aiCrossCheckBtn = document.getElementById("aiCrossCheckBtn");
 const generateBtn = document.getElementById("generateBtn");
 
 const useOfficialTemplate = document.getElementById("useOfficialTemplate");
@@ -331,10 +333,14 @@ function renderBankInspector() {
 async function runGenerate(seed = null) {
   if (!state.bank) return;
   const usingGemini = useGeminiGenerate.checked;
+  const doingCrossCheck = aiCrossCheckBeforeGen.checked;
   generateBtn.disabled = true;
+  aiCrossCheckBtn.disabled = true;
   reshuffleBtn.disabled = true;
   const origGenText = generateBtn.textContent;
-  generateBtn.textContent = usingGemini
+  generateBtn.textContent = doingCrossCheck
+    ? "AI Cross-Checking & Generating 3 Sets..."
+    : usingGemini
     ? "Generating 3 Sets via Gemini API..."
     : "Generating 3 Sets...";
   try {
@@ -345,12 +351,17 @@ async function runGenerate(seed = null) {
         bank: state.bank,
         seed,
         use_gemini: usingGemini,
+        ai_cross_check: doingCrossCheck,
         gemini_api_key: geminiApiKeyInput.value.trim() || null,
         gemini_model: geminiModelSelect.value,
       }),
     });
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
+    if (data.verified_bank) {
+      state.bank = data.verified_bank;
+      renderBankInspector();
+    }
     state.sets = data.sets;
     state.overlap = data.overlap_summary;
     exportSection.classList.remove("hidden");
@@ -370,7 +381,7 @@ async function runGenerate(seed = null) {
       coverageNote;
 
     if (data.quality_notes && data.quality_notes.length) {
-      geminiNotesBox.innerHTML = `<div class="alert alert-ok"><strong>Gemini Exam Setter Verification Notes:</strong><ul>${data.quality_notes
+      geminiNotesBox.innerHTML = `<div class="alert alert-ok"><strong>AI Cross-Check &amp; Exam Setter Verification Notes:</strong><ul>${data.quality_notes
         .map((n) => `<li>${escapeHtml(n)}</li>`)
         .join("")}</ul></div>`;
     } else {
@@ -383,10 +394,39 @@ async function runGenerate(seed = null) {
     alert("Generation failed: " + err.message);
   } finally {
     generateBtn.disabled = false;
+    aiCrossCheckBtn.disabled = false;
     reshuffleBtn.disabled = false;
     generateBtn.textContent = origGenText;
   }
 }
+
+aiCrossCheckBtn.addEventListener("click", async () => {
+  if (!state.bank) return;
+  aiCrossCheckBtn.disabled = true;
+  generateBtn.disabled = true;
+  const orig = aiCrossCheckBtn.textContent;
+  aiCrossCheckBtn.textContent = "Cross-Checking with AI...";
+  try {
+    const res = await fetch("/api/cross-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bank: state.bank,
+        gemini_api_key: geminiApiKeyInput.value.trim() || null,
+        gemini_model: geminiModelSelect.value,
+      }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    onBankLoaded(data.bank, data.report);
+  } catch (err) {
+    alert("AI Cross-Check failed: " + err.message);
+  } finally {
+    aiCrossCheckBtn.disabled = false;
+    generateBtn.disabled = false;
+    aiCrossCheckBtn.textContent = orig;
+  }
+});
 
 generateBtn.addEventListener("click", () => runGenerate(Math.floor(Math.random() * 1000000000)));
 reshuffleBtn.addEventListener("click", () => runGenerate(Math.floor(Math.random() * 1000000000)));

@@ -6,20 +6,26 @@ from unittest.mock import patch
 
 import pytest
 
-from app import get_config
+from app import GenerateRequest, cross_check_bank, generate_sets, get_config
 from backend.gemini_service import (
+    GeminiBankCrossCheckResponse,
     GeminiDescItem,
     GeminiExtractedBank,
     GeminiFIBItem,
+    GeminiMCQCrossCheckItem,
     GeminiMCQItem,
+    GeminiMatchCrossCheckItem,
     GeminiMatchItem,
     GeminiSingleSetSelection,
     GeminiThreeSetsResponse,
+    cross_check_bank_with_ai,
     extract_questions_with_gemini,
     generate_sets_with_gemini,
     resolve_api_key,
 )
-from backend.parsers import parse_uploaded_files
+from backend.generator import generate_three_sets
+from backend.models import MCQQuestion, MatchPair
+from backend.parsers import norm_key, parse_uploaded_files
 from backend.templates import build_excel_template
 
 
@@ -140,3 +146,86 @@ def test_api_config_endpoint():
     cfg = asyncio.run(get_config())
     assert "has_env_key" in cfg
     assert cfg["default_model"] == "gemini-3.5-flash-lite"
+
+
+def test_cross_check_bank_with_ai_resolves_preshuffled_match_and_repairs_option():
+    xlsx = build_excel_template(populated_full_sample=True)
+    bank, _ = parse_uploaded_files([("sample.xlsx", xlsx)])
+
+    # Replace match_pairs with a 5-item pre-shuffled Word Match block (shuffled right column)
+    bank.match_pairs = [
+        MatchPair(id="m-1", column_a="Open-die forging", column_b="Spark arrester", is_pre_shuffled=True, group_id="doc::g1"),
+        MatchPair(id="m-2", column_a="Closed-die forging", column_b="Welding", is_pre_shuffled=True, group_id="doc::g1"),
+        MatchPair(id="m-3", column_a="Butt Joint", column_b="Molding pattern", is_pre_shuffled=True, group_id="doc::g1"),
+        MatchPair(id="m-4", column_a="Wood", column_b="Impression die drop forging", is_pre_shuffled=True, group_id="doc::g1"),
+        MatchPair(id="m-5", column_a="CUPOLA furnace", column_b="Smith forging", is_pre_shuffled=True, group_id="doc::g1"),
+        MatchPair(id="m-6", column_a="Ohmmeter", column_b="Wrong text", is_pre_shuffled=False),
+    ]
+    bank.mcqs[0] = MCQQuestion(
+        id="mcq-unresolved",
+        question="Unit of electrical power?",
+        options=["Volt", "Ampere", "Watt", "Ohm"],
+        answer="",
+        answer_letter=None,
+    )
+
+    fake_check = GeminiBankCrossCheckResponse(
+        match_results=[
+            GeminiMatchCrossCheckItem(id="m-1", verified_column_b="Smith forging", option_available_in_bank=True, is_valid=True),
+            GeminiMatchCrossCheckItem(id="m-2", verified_column_b="Impression die drop forging", option_available_in_bank=True, is_valid=True),
+            GeminiMatchCrossCheckItem(id="m-3", verified_column_b="Welding", option_available_in_bank=True, is_valid=True),
+            GeminiMatchCrossCheckItem(id="m-4", verified_column_b="Molding pattern", option_available_in_bank=True, is_valid=True),
+            GeminiMatchCrossCheckItem(id="m-5", verified_column_b="Spark arrester", option_available_in_bank=True, is_valid=True),
+            GeminiMatchCrossCheckItem(
+                id="m-6",
+                verified_column_b="Measures electrical resistance",
+                option_available_in_bank=False,
+                is_valid=True,
+                issue_note="Replaced incorrect Column B with accurate definition.",
+            ),
+        ],
+        mcq_results=[
+            GeminiMCQCrossCheckItem(id="mcq-unresolved", answer_letter="c", is_valid=True),
+        ],
+        summary_notes=["Verified all Match options and repaired 1 mismatched answer."],
+    )
+    fake_resp = SimpleNamespace(parsed=fake_check, text="")
+
+    with patch("backend.gemini_service.genai.Client") as mock_client_cls:
+        mock_client_cls.return_value.models.generate_content.return_value = fake_resp
+        verified_bank, notes = cross_check_bank_with_ai(bank, api_key="fake-key")
+
+    assert all(not mp.is_pre_shuffled for mp in verified_bank.match_pairs)
+    by_id = {mp.id: mp for mp in verified_bank.match_pairs}
+    assert by_id["m-1"].column_b == "Smith forging"
+    assert by_id["m-6"].column_b == "Measures electrical resistance"
+    assert verified_bank.mcqs[0].answer_letter == "c"
+    assert verified_bank.mcqs[0].answer == "Watt"
+    assert any("repaired 1 missing/mismatched Column B option" in n for n in notes)
+
+    # Every generated set MUST now contain the exact verified correct option in Column B (A..E)
+    sets = generate_three_sets(verified_bank, seed=12)
+    expected_map = {norm_key(mp.column_a): mp.column_b for mp in verified_bank.match_pairs}
+    for s in sets:
+        for item in s.match_items:
+            assert item.correct_letter in ("A", "B", "C", "D", "E")
+            assert item.correct_column_b == expected_map[norm_key(item.column_a)]
+            displayed_target = [x for x in s.match_items if x.display_letter == item.correct_letter][0]
+            assert displayed_target.display_column_b == expected_map[norm_key(item.column_a)]
+
+    # Verify /api/generate runs cross_check_bank_with_ai BEFORE deterministic generation when ai_cross_check=True
+    with patch("backend.gemini_service.genai.Client") as mock_client_cls:
+        mock_client_cls.return_value.models.generate_content.return_value = fake_resp
+        gen_resp = asyncio.run(
+            generate_sets(
+                GenerateRequest(
+                    bank=bank,
+                    seed=12,
+                    use_gemini=False,
+                    ai_cross_check=True,
+                    gemini_api_key="fake-key",
+                )
+            )
+        )
+    assert gen_resp.verified_bank is not None
+    assert all(item.correct_letter in ("A", "B", "C", "D", "E") for s in gen_resp.sets for item in s.match_items)

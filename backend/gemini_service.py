@@ -5,7 +5,7 @@ import os
 import random
 import re
 import zipfile
-from typing import Optional
+from typing import Literal, Optional
 
 import openpyxl
 import xlrd
@@ -30,6 +30,7 @@ from backend.models import (
     QuestionBank,
 )
 from backend.parsers import (
+    _LEADING_ALPHA_RE,
     _load_openpyxl_safe,
     _make_desc,
     _make_fib,
@@ -38,6 +39,7 @@ from backend.parsers import (
     clean_space,
     convert_doc_to_docx_bytes,
     norm_key,
+    resolve_mcq_answer,
 )
 
 
@@ -99,6 +101,36 @@ class GeminiThreeSetsResponse(BaseModel):
     )
 
 
+class GeminiMatchCrossCheckItem(BaseModel):
+    id: str
+    verified_column_b: str = Field(
+        default="",
+        description="The true matching Column B answer text (without a)/A. prefix) for this item's Column A",
+    )
+    option_available_in_bank: bool = Field(
+        default=True,
+        description="True if the correct Column B answer already existed in the block/pair; False if it was missing, swapped, or needed correction",
+    )
+    is_valid: bool = Field(
+        default=True,
+        description="True if verified_column_b is an accurate, unambiguous match for Column A",
+    )
+    issue_note: str = ""
+
+
+class GeminiMCQCrossCheckItem(BaseModel):
+    id: str
+    answer_letter: Optional[Literal["a", "b", "c", "d"]] = None
+    is_valid: bool = True
+    issue_note: str = ""
+
+
+class GeminiBankCrossCheckResponse(BaseModel):
+    match_results: list[GeminiMatchCrossCheckItem] = Field(default_factory=list)
+    mcq_results: list[GeminiMCQCrossCheckItem] = Field(default_factory=list)
+    summary_notes: list[str] = Field(default_factory=list)
+
+
 def resolve_api_key(provided_key: Optional[str]) -> str:
     key = (provided_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
@@ -116,13 +148,38 @@ def _generate_content_with_env_fallback(
 ):
     primary_key = resolve_api_key(api_key)
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    fallback_models = [model_name] + [
+        m for m in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash") if m != model_name
+    ]
+
+    def _call_with_key(key: str):
+        client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(
+                timeout=18000,
+                retry_options=types.HttpRetryOptions(attempts=2),
+            ),
+        )
+        last_exc: Optional[Exception] = None
+        for idx, m in enumerate(fallback_models):
+            try:
+                return client.models.generate_content(model=m, contents=contents, config=config)
+            except Exception as exc:
+                last_exc = exc
+                err_txt = str(exc)
+                if idx < len(fallback_models) - 1 and any(
+                    tok in err_txt for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "timeout", "Timeout")
+                ):
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     try:
-        client = genai.Client(api_key=primary_key)
-        return client.models.generate_content(model=model_name, contents=contents, config=config)
+        return _call_with_key(primary_key)
     except Exception as exc:
         if "API_KEY_INVALID" in str(exc) and env_key and primary_key != env_key:
-            client = genai.Client(api_key=env_key)
-            return client.models.generate_content(model=model_name, contents=contents, config=config)
+            return _call_with_key(env_key)
         raise
 
 
@@ -332,7 +389,14 @@ def _format_bank_for_prompt(bank: QuestionBank, rng: Optional[random.Random] = N
         lines.append(f"[{f.id}] ({lbl}) Q: {f.question[:170]} || Ans: {f.answer or '?'}")  # type: ignore[attr-defined]
 
     lines.append("\n=== MATCH THE FOLLOWING (Select 5 unambiguous pairs per set across ALL units/parts) ===")
-    for mp, lbl in sample_stratified_shuffled(bank.match_pairs, 5, 45):
+    match_candidates = [
+        mp
+        for mp in bank.match_pairs
+        if mp.column_a.strip()
+        and mp.column_b.strip()
+        and not any("flagged" in w.lower() for w in mp.warnings)
+    ] or bank.match_pairs
+    for mp, lbl in sample_stratified_shuffled(match_candidates, 5, 45):
         lines.append(f"[{mp.id}] ({lbl}) A: {mp.column_a[:95]} <-> B: {mp.column_b[:95]}")  # type: ignore[attr-defined]
 
     lines.append("\n=== 2-MARK QUESTIONS (Select 12 per set across ALL units/parts) ===")
@@ -384,6 +448,163 @@ def _resolve_picked_ids(
                 return chosen
 
     return chosen
+
+
+def cross_check_bank_with_ai(
+    bank: QuestionBank,
+    api_key: Optional[str] = None,
+    model_name: str = "gemini-3.5-flash-lite",
+) -> tuple[QuestionBank, list[str]]:
+    """
+    Cross-check Match the Following pairs (resolving pre-shuffled Word blocks and verifying/fixing
+    missing or mismatched Column B answers) and unverified MCQs via Gemini before preparing sets.
+    """
+    verified_bank = bank.model_copy(deep=True)
+    unverified_mcqs = [
+        m
+        for m in verified_bank.mcqs
+        if len(m.options) == 4 and (m.answer_letter is None or not clean_space(m.answer))
+    ]
+    if not verified_bank.match_pairs and not unverified_mcqs:
+        return verified_bank, []
+
+    prompt_lines: list[str] = []
+    if verified_bank.match_pairs:
+        prompt_lines.append("=== MATCH THE FOLLOWING ITEMS TO VERIFY ===")
+        pre_groups: dict[str, list[MatchPair]] = {}
+        direct_items: list[MatchPair] = []
+        for mp in verified_bank.match_pairs:
+            if mp.is_pre_shuffled and mp.group_id:
+                pre_groups.setdefault(mp.group_id, []).append(mp)
+            else:
+                direct_items.append(mp)
+
+        for gid, grp in pre_groups.items():
+            opts_pool = [clean_space(g.column_b) for g in grp if clean_space(g.column_b)]
+            prompt_lines.append(f"\n[Pre-Shuffled Word Block {gid}]")
+            prompt_lines.append("Column A prompts:")
+            for g in grp:
+                prompt_lines.append(f"  [{g.id}] Column A: {g.column_a}")
+            prompt_lines.append(f"Available shuffled Column B options in this block: {opts_pool}")
+
+        if direct_items:
+            prompt_lines.append("\n[Direct Pairs (Column A -> Bank Column B)]")
+            for mp in direct_items[:60]:
+                prompt_lines.append(f"[{mp.id}] A: {mp.column_a} || Bank B: {mp.column_b}")
+
+    if unverified_mcqs:
+        prompt_lines.append("\n=== MCQS NEEDING ANSWER CROSS-CHECK ===")
+        for m in unverified_mcqs[:40]:
+            opts = " | ".join(f"{chr(97+i)}) {o}" for i, o in enumerate(m.options[:4]))
+            prompt_lines.append(f"[{m.id}] Q: {m.question[:180]} || {opts} || BankAns: {m.answer or '(missing)'}")
+
+    system_prompt = (
+        "You are an academic subject-matter reviewer verifying a Question Bank BEFORE exam papers are prepared.\n"
+        "For EVERY Match the Following item:\n"
+        "1. If it belongs to a Pre-Shuffled Word Block, determine which option in 'Available shuffled Column B options' "
+        "truly answers that Column A prompt, and return that exact option text in `verified_column_b`.\n"
+        "2. If none of the options in the block/pair is a correct match (missing/wrong/garbled answer), set "
+        "`option_available_in_bank = false`, provide the accurate short Column B answer in `verified_column_b`, "
+        "and briefly explain the fix in `issue_note`.\n"
+        "3. For Direct Pairs, verify `Bank B` accurately answers `A`. Keep `verified_column_b` equal to `Bank B` when valid "
+        "(do NOT alter valid answers unnecessarily); only replace `verified_column_b` and set `option_available_in_bank = false` "
+        "if `Bank B` is empty, swapped, truncated, or factually wrong.\n"
+        "4. Strip any leading 'a)' / 'A.' option letters from `verified_column_b`.\n"
+        "For MCQs needing answer cross-check, identify the matching `answer_letter` (a, b, c, or d) if one option is clearly correct."
+    )
+
+    response = _generate_content_with_env_fallback(
+        api_key,
+        model_name,
+        "\n".join(prompt_lines),
+        types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            response_mime_type="application/json",
+            response_schema=GeminiBankCrossCheckResponse,
+            temperature=0.1,
+        ),
+    )
+
+    parsed: GeminiBankCrossCheckResponse = response.parsed
+    if parsed is None:
+        parsed = GeminiBankCrossCheckResponse.model_validate_json(response.text)
+
+    match_by_id = {mp.id: mp for mp in verified_bank.match_pairs}
+    preshuffled_resolved = 0
+    repaired_count = 0
+    flagged_count = 0
+    verified_direct = 0
+
+    for item in parsed.match_results:
+        mp = match_by_id.get(item.id)
+        if mp is None:
+            continue
+        cleaned_b = _LEADING_ALPHA_RE.sub("", clean_space(item.verified_column_b)).strip()
+        if item.is_valid and cleaned_b:
+            was_pre = mp.is_pre_shuffled
+            mp.column_b = cleaned_b
+            mp.is_pre_shuffled = False
+            mp.group_id = ""
+            mp.warnings = []
+            if was_pre:
+                preshuffled_resolved += 1
+            elif not item.option_available_in_bank:
+                repaired_count += 1
+            else:
+                verified_direct += 1
+        else:
+            flagged_count += 1
+            note = clean_space(item.issue_note) or "No valid matching Column B option found."
+            if not any("flagged" in w.lower() for w in mp.warnings):
+                mp.warnings.append(f"AI Cross-Check flagged: {note}")
+
+    mcq_by_id = {m.id: m for m in verified_bank.mcqs}
+    mcq_fixed = 0
+    for m_res in parsed.mcq_results:
+        mcq = mcq_by_id.get(m_res.id)
+        if mcq is None:
+            continue
+        if m_res.answer_letter and m_res.answer_letter in ("a", "b", "c", "d"):
+            resolved_ans, resolved_ltr, warns = resolve_mcq_answer(mcq.options, m_res.answer_letter)
+            if resolved_ltr:
+                mcq.answer_letter = resolved_ltr  # type: ignore[assignment]
+                mcq.answer = resolved_ans
+                mcq.warnings = warns
+                mcq_fixed += 1
+
+    # Deduplicate verified Match pairs whose (Column A, Column B) matched after un-shuffling
+    deduped_matches: list[MatchPair] = []
+    seen_match_keys: set[str] = set()
+    for mp in verified_bank.match_pairs:
+        if mp.is_pre_shuffled:
+            deduped_matches.append(mp)
+            continue
+        mk = f"{norm_key(mp.column_a)}::{norm_key(mp.column_b)}"
+        if mk not in seen_match_keys:
+            seen_match_keys.add(mk)
+            deduped_matches.append(mp)
+    verified_bank.match_pairs = deduped_matches
+
+    notes: list[str] = []
+    if verified_bank.match_pairs:
+        parts = []
+        if preshuffled_resolved:
+            parts.append(f"resolved {preshuffled_resolved} pre-shuffled Word Match item(s) to true answers")
+        if verified_direct:
+            parts.append(f"verified {verified_direct} direct Match pair(s)")
+        if repaired_count:
+            parts.append(f"repaired {repaired_count} missing/mismatched Column B option(s)")
+        if flagged_count:
+            parts.append(f"flagged {flagged_count} ambiguous pair(s)")
+        if parts:
+            notes.append("AI Match Cross-Check before generation: " + "; ".join(parts) + ".")
+    if mcq_fixed:
+        notes.append(f"AI MCQ Cross-Check resolved correct option letters for {mcq_fixed} MCQ(s).")
+    for sn in parsed.summary_notes[:3]:
+        if clean_space(sn) and clean_space(sn) not in notes:
+            notes.append(clean_space(sn))
+
+    return verified_bank, notes
 
 
 def generate_sets_with_gemini(
@@ -447,11 +668,22 @@ def generate_sets_with_gemini(
         mcqs = _resolve_picked_ids(sel.mcq_ids, mcq_pool, 15, fb_mcq, idx)
         fibs = _resolve_picked_ids(sel.fill_blank_ids, bank.fill_blanks, 5, fb_fib, idx)
         matches = _resolve_picked_ids(sel.match_pair_ids, bank.match_pairs, 5, fb_match, idx)
-        twos = _resolve_picked_ids(sel.two_mark_ids, bank.two_marks, 12, fb_2m, idx)
-        threes = _resolve_picked_ids(sel.three_mark_ids, bank.three_marks, 6, fb_3m, idx)
-        fives = _resolve_picked_ids(sel.five_mark_ids, bank.five_marks, 2, fb_5m, idx)
-        for lst in (mcqs, fibs, matches, twos, threes, fives):
+        # Never mix items across unverified pre-shuffled Word blocks or pick empty/incomplete Match rows
+        if (
+            any(not m.column_a.strip() or not m.column_b.strip() for m in matches)
+            or (
+                all(m.is_pre_shuffled for m in fb_match[idx])
+                and (
+                    not all(m.is_pre_shuffled for m in matches)
+                    or len({m.group_id for m in matches}) > 1
+                )
+            )
+        ):
+            matches = list(fb_match[idx])
+        for lst in (mcqs, fibs, twos := _resolve_picked_ids(sel.two_mark_ids, bank.two_marks, 12, fb_2m, idx), threes := _resolve_picked_ids(sel.three_mark_ids, bank.three_marks, 6, fb_3m, idx), fives := _resolve_picked_ids(sel.five_mark_ids, bank.five_marks, 2, fb_5m, idx)):
             rng.shuffle(lst)
+        if not all(m.is_pre_shuffled for m in matches):
+            rng.shuffle(matches)
 
         generated.append(
             GeneratedSet(
