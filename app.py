@@ -203,7 +203,13 @@ async def generate_sets(req: GenerateRequest):
     working_bank = req.bank
     precheck_notes: list[str] = []
     should_ai_check = req.use_gemini if req.ai_cross_check is None else req.ai_cross_check
-    if should_ai_check:
+    already_checked = (
+        req.bank.metadata.get("_ai_checked") == "1"
+        and not any(mp.is_pre_shuffled for mp in req.bank.match_pairs)
+    )
+    if should_ai_check and already_checked:
+        precheck_notes = ["AI Cross-Check already verified for this Question Bank."]
+    elif should_ai_check:
         try:
             working_bank, precheck_notes = cross_check_bank_with_ai(
                 req.bank,

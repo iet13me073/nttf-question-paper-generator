@@ -228,4 +228,43 @@ def test_cross_check_bank_with_ai_resolves_preshuffled_match_and_repairs_option(
             )
         )
     assert gen_resp.verified_bank is not None
+    assert gen_resp.verified_bank.metadata.get("_ai_checked") == "1"
     assert all(item.correct_letter in ("A", "B", "C", "D", "E") for s in gen_resp.sets for item in s.match_items)
+
+
+def test_504_deadline_exceeded_triggers_model_fallback_and_compact_direct_match():
+    xlsx = build_excel_template(populated_full_sample=True)
+    bank, _ = parse_uploaded_files([("sample.xlsx", xlsx)])
+    orig_col_b = bank.match_pairs[0].column_b
+
+    # Simulate 504 DEADLINE_EXCEEDED on first model call, followed by compact valid response on fallback model
+    compact_ok = GeminiBankCrossCheckResponse(
+        match_results=[
+            GeminiMatchCrossCheckItem(
+                id=mp.id,
+                verified_column_b="",  # Empty when already valid in direct pair
+                option_available_in_bank=True,
+                is_valid=True,
+            )
+            for mp in bank.match_pairs
+        ],
+        summary_notes=["All direct pairs verified quickly."],
+    )
+    ok_resp = SimpleNamespace(parsed=compact_ok, text="")
+
+    call_models = []
+
+    def side_effect(model, contents, config):
+        call_models.append(model)
+        if len(call_models) == 1:
+            raise RuntimeError("504 DEADLINE_EXCEEDED. Deadline expired before operation could complete.")
+        return ok_resp
+
+    with patch("backend.gemini_service.genai.Client") as mock_client_cls:
+        mock_client_cls.return_value.models.generate_content.side_effect = side_effect
+        vbank, notes = cross_check_bank_with_ai(bank, api_key="fake-key", model_name="gemini-3.5-flash-lite")
+
+    assert call_models[0] == "gemini-3.5-flash-lite"
+    assert call_models[1] == "gemini-3.1-flash-lite"
+    assert vbank.match_pairs[0].column_b == orig_col_b
+    assert vbank.metadata.get("_ai_checked") == "1"
